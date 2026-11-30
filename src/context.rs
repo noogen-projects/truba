@@ -3,12 +3,16 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::hash::Hash;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
-use futures::future;
+use futures::{FutureExt, future};
 use parking_lot::{Mutex, MutexGuard};
-use tokio::task::{JoinError, JoinHandle};
+use tokio::runtime::Handle;
+use tokio::sync::broadcast;
+use tokio::task::{self, AbortHandle, JoinError, JoinHandle};
 
+use crate::task::{SpawnOptions, TaskFailed, TaskFailures, panic_reason};
 use crate::{Channel, Message, System, TaskId};
 
 #[derive(Clone, Default)]
@@ -25,6 +29,17 @@ impl TaskHandles {
         self.handles.lock().remove(id)
     }
 
+    /// Handle to abort the task, if it is not finished yet.
+    pub fn abort_handle(&self, id: &TaskId) -> Option<AbortHandle> {
+        self.handles.lock().get(id).map(JoinHandle::abort_handle)
+    }
+
+    // Spawns under the lock: a task finished before its handle is added would leave the handle forever
+    fn spawn(&self, id: TaskId, spawn: impl FnOnce() -> JoinHandle<()>) {
+        let mut handles = self.handles.lock();
+        handles.insert(id, spawn());
+    }
+
     pub fn is_empty(&self) -> bool {
         self.handles.lock().is_empty()
     }
@@ -33,27 +48,69 @@ impl TaskHandles {
         self.handles.lock().len()
     }
 
+    /// Waits for the task. A task does not wait for itself: joining the current task returns at once.
     pub async fn join(&self, id: &TaskId) -> Result<(), JoinError> {
-        if let Some(handle) = self.remove(id) {
-            handle.await
-        } else {
-            Ok(())
+        match self.remove(id) {
+            Some(handle) if is_current(&handle) => {
+                self.add(*id, handle);
+                Ok(())
+            },
+            Some(handle) => handle.await,
+            None => Ok(()),
         }
     }
 
+    /// Waits for all the tasks except the current one: a task of the context does not wait for itself.
     pub async fn join_all(&self) {
-        let handles: Vec<_> = self.handles.lock().drain().map(|(_, handle)| handle).collect();
+        let handles: Vec<_> = self
+            .handles
+            .lock()
+            .drain()
+            .map(|(_, handle)| handle)
+            .filter(|handle| !is_current(handle))
+            .collect();
         future::join_all(handles).await;
+    }
+}
+
+fn is_current(handle: &JoinHandle<()>) -> bool {
+    task::try_id() == Some(handle.id())
+}
+
+// Removes the task handle when the task completes or is aborted. The handle of a panicked task stays until it is
+// joined: joining returns the panic
+struct RemoveHandle {
+    handles: TaskHandles,
+    id: TaskId,
+    keep: bool,
+}
+
+impl Drop for RemoveHandle {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.handles.remove(&self.id);
+        }
     }
 }
 
 pub type DefaultActorId = String;
 pub type DefaultContext = Context<DefaultActorId>;
 
-#[derive(Clone)]
 pub struct Context<ActorId = DefaultActorId> {
     system: Arc<Mutex<System<ActorId>>>,
     handles: TaskHandles,
+    failures: TaskFailures,
+}
+
+// Not derived: the derive would require `ActorId: Clone`
+impl<ActorId> Clone for Context<ActorId> {
+    fn clone(&self) -> Self {
+        Self {
+            system: self.system.clone(),
+            handles: self.handles.clone(),
+            failures: self.failures.clone(),
+        }
+    }
 }
 
 impl<ActorId> Default for Context<ActorId> {
@@ -61,6 +118,7 @@ impl<ActorId> Default for Context<ActorId> {
         Self {
             system: Default::default(),
             handles: Default::default(),
+            failures: Default::default(),
         }
     }
 }
@@ -74,21 +132,94 @@ impl<ActorId> Context<ActorId> {
         Self {
             system: Arc::new(Mutex::new(system)),
             handles: Default::default(),
+            failures: Default::default(),
         }
     }
 
+    /// Spawns the task on the current runtime.
     pub fn spawn<T>(&self, future: T) -> TaskId
     where
         T: Future<Output = ()> + Send + 'static,
     {
+        self.spawn_with(SpawnOptions::default(), future)
+    }
+
+    /// Spawns the task with the name for failure reports ([`TaskFailed::name`]).
+    pub fn spawn_named<T>(&self, name: impl Into<String>, future: T) -> TaskId
+    where
+        T: Future<Output = ()> + Send + 'static,
+    {
+        self.spawn_with(SpawnOptions::new().name(name), future)
+    }
+
+    /// Spawns the task on the given runtime.
+    pub fn spawn_on<T>(&self, runtime: impl Into<Handle>, future: T) -> TaskId
+    where
+        T: Future<Output = ()> + Send + 'static,
+    {
+        self.spawn_with(SpawnOptions::new().on(runtime.into()), future)
+    }
+
+    /// Spawns the task with the options. A panic of the task is reported ([`Self::task_failures`]) and then
+    /// propagated as usual: joining the task returns the panic error.
+    pub fn spawn_with<T>(&self, options: SpawnOptions, future: T) -> TaskId
+    where
+        T: Future<Output = ()> + Send + 'static,
+    {
         let task_id = self.system().next_task_id();
-        let handles = self.handles.clone();
-        let handle = tokio::spawn(async move {
-            future.await;
-            handles.remove(&task_id);
+        let SpawnOptions { name, runtime } = options;
+        let remove = RemoveHandle {
+            handles: self.handles.clone(),
+            id: task_id,
+            keep: false,
+        };
+        let failures = self.failures.clone();
+
+        let task = async move {
+            if let Err(panic) = AssertUnwindSafe(future).catch_unwind().await {
+                let mut remove = remove;
+                remove.keep = true;
+                failures.report(TaskFailed {
+                    task_id,
+                    name,
+                    reason: panic_reason(&*panic),
+                });
+                panic::resume_unwind(panic);
+            }
+        };
+
+        self.handles.spawn(task_id, || match &runtime {
+            Some(runtime) => runtime.spawn(task),
+            None => tokio::spawn(task),
         });
-        self.handles.add(task_id, handle);
+
         task_id
+    }
+
+    /// Aborts the task. `false` - the task is already finished.
+    pub fn abort(&self, id: &TaskId) -> bool {
+        match self.handles.abort_handle(id) {
+            Some(handle) => {
+                handle.abort();
+                true
+            },
+            None => false,
+        }
+    }
+
+    /// Panics of the context tasks since the subscription; earlier ones are in [`Self::failed`].
+    pub fn task_failures(&self) -> broadcast::Receiver<TaskFailed> {
+        self.failures.subscribe()
+    }
+
+    /// Panics of the context tasks so far.
+    pub fn failed(&self) -> Vec<TaskFailed> {
+        self.failures.failed()
+    }
+
+    /// Waits for the first panic of a context task, or returns it if it has already happened. Cancel safe.
+    pub async fn task_failed(&self) -> TaskFailed {
+        self.failures.first().await
     }
 
     pub fn extract_channel<M: Message>(&self) -> Option<M::Channel> {

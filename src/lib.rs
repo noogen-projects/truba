@@ -5,9 +5,11 @@ pub use tokio;
 pub use crate::channel::{
     BroadcastChannel, Channel, Message, MpscChannel, Receiver, Sender, UnboundedMpscChannel, WatchChannel,
 };
+pub use crate::children::{Children, ReplySender};
 pub use crate::context::{Context, DefaultActorId, DefaultContext};
 pub use crate::continuous_stream::ContinuousStream;
 pub use crate::system::System;
+pub use crate::task::{SpawnOptions, TaskFailed};
 
 #[macro_export]
 macro_rules! raw_event_loop {
@@ -77,8 +79,27 @@ macro_rules! spawn_min_event_loop {
     };
 }
 
+/// Spawns an [`event_loop!`] as a task of the context: `spawn_event_loop!(ctx, { ... })`, on the given runtime:
+/// `spawn_event_loop!(ctx, on runtime, { ... })`, or with [`SpawnOptions`]: `spawn_event_loop!(ctx, with options,
+/// { ... })`.
 #[macro_export]
 macro_rules! spawn_event_loop {
+    ($ctx: expr, on $runtime: expr, { $($select: tt)* }) => {
+        $ctx.clone().spawn_on($runtime, async move {
+            $crate::event_loop!(
+                $ctx,
+                { $($select)* }
+            )
+        })
+    };
+    ($ctx: expr, with $options: expr, { $($select: tt)* }) => {
+        $ctx.clone().spawn_with($options, async move {
+            $crate::event_loop!(
+                $ctx,
+                { $($select)* }
+            )
+        })
+    };
     ($ctx: expr, { $($select: tt)* }) => {
         $ctx.clone().spawn(async move {
             $crate::event_loop!(
@@ -90,9 +111,11 @@ macro_rules! spawn_event_loop {
 }
 
 pub mod channel;
+pub mod children;
 pub mod context;
 pub mod continuous_stream;
 pub mod system;
+pub mod task;
 
 #[derive(Debug, Copy, Clone, Hash, PartialOrd, PartialEq, Ord, Eq)]
 pub struct TaskId(u64);
