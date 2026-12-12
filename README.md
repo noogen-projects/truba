@@ -74,6 +74,7 @@ impl Message for Request {
 async fn main() {
     let ctx = DefaultContext::new();
     let mut requests = ctx.receiver::<Request>();
+
     ctx.spawn(async move {
         while let Some(Request::Double(value, reply)) = requests.recv().await {
             reply.reply(value * 2);
@@ -92,5 +93,36 @@ async fn main() {
 - `AskReply::timeout` gives `AskError::Timeout` if the actor does not reply in time;
   `AskError::Dropped` — the actor has dropped the reply sender.
 - `Reply::reply` on the actor side tells whether the asker is still there.
+
+## Ask or report
+
+Two mechanisms bring a result back, and they are for opposite cases:
+
+| | `ask` | `Children::spawn_report` |
+| --- | --- | --- |
+| Who needs the result | another task: it asks the actor | the actor itself: it has started a long work |
+| Does it wait | yes, for the reply (`AskReply`) | no: it keeps handling its messages |
+| How the result comes | straight to the asker, through a `oneshot` | as an ordinary message to the queue of the actor |
+| The other side | the actor calls `Reply::reply` | a child task, aborted when the actor stops |
+
+Use `ask` to get an answer from an actor. Use `spawn_report` inside an actor for a work that must not
+block its event loop — awaiting it in a handler would stop the actor from handling anything else.
+
+They meet when an actor is asked for something that takes long: the handler hands the work to a child
+and moves the reply sender into the report, and the actor replies when the report comes.
+
+```rust ignore
+CalcRequest::Square(value, reply) => {
+    children.spawn_report(square(value), report_sender.clone(), move |squared| CalcRequest::Squared(squared, reply));
+},
+CalcRequest::Squared(squared, reply) => {
+    reply.reply(squared);
+},
+```
+
+The whole of it is in [examples/ask_and_report.rs](examples/ask_and_report.rs).
+
+Sending to a channel has the same two forms: `TrySend::try_send` does not wait and fails on a full
+channel, `SendWait::send_wait` waits for room.
 
 This and more examples you can find in the [examples](examples/) directory.
