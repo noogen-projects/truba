@@ -33,35 +33,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use thiserror::Error;
-use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::oneshot;
 
-use crate::children::ReplySender;
-
-/// Sends a message without waiting: on failure the reason comes back with the message.
-///
-/// The async counterpart, which waits for room in a bounded channel, is [`ReplySender`].
-pub trait TrySend<M> {
-    fn try_send(&self, message: M) -> Result<(), TrySendError<M>>;
-}
-
-impl<M> TrySend<M> for mpsc::Sender<M> {
-    fn try_send(&self, message: M) -> Result<(), TrySendError<M>> {
-        mpsc::Sender::try_send(self, message)
-    }
-}
-
-impl<M> TrySend<M> for mpsc::UnboundedSender<M> {
-    fn try_send(&self, message: M) -> Result<(), TrySendError<M>> {
-        self.send(message).map_err(Into::into)
-    }
-}
-
-impl<M> TrySend<M> for broadcast::Sender<M> {
-    fn try_send(&self, message: M) -> Result<(), TrySendError<M>> {
-        self.send(message).map(drop).map_err(|err| TrySendError::Closed(err.0))
-    }
-}
+use crate::send::{SendWait, TrySend};
 
 /// Why a request has got no reply.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -110,10 +84,10 @@ pub trait AskWait<M> {
     ) -> impl Future<Output = Result<R, AskError>> + Send;
 }
 
-impl<M: Send + 'static, S: ReplySender<M> + Sync> AskWait<M> for S {
+impl<M: Send + 'static, S: SendWait<M> + Sync> AskWait<M> for S {
     async fn ask_wait<R: Send>(&self, make: impl FnOnce(oneshot::Sender<R>) -> M + Send) -> Result<R, AskError> {
         let (sender, receiver) = oneshot::channel();
-        self.send_reply(make(sender))
+        self.send_wait(make(sender))
             .await
             .map_err(|_| AskError::NotSent("channel closed".into()))?;
         AskReply::from(receiver).await
@@ -166,6 +140,8 @@ impl<R> Reply<R> for oneshot::Sender<R> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::mpsc;
+
     use super::*;
 
     #[derive(Debug)]

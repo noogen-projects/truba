@@ -2,13 +2,16 @@
 
 pub use tokio;
 
-pub use crate::ask::{Ask, AskError, AskReply, AskWait, Reply, TrySend};
+pub use crate::ask::{Ask, AskError, AskReply, AskWait, Reply};
 pub use crate::channel::{
     BroadcastChannel, Channel, Message, MpscChannel, Receiver, Sender, UnboundedMpscChannel, WatchChannel,
 };
-pub use crate::children::{Children, ReplySender};
+pub use crate::children::Children;
+#[allow(deprecated)]
+pub use crate::children::ReplySender;
 pub use crate::context::{Context, DefaultActorId, DefaultContext};
 pub use crate::continuous_stream::ContinuousStream;
+pub use crate::send::{SendWait, TrySend};
 pub use crate::system::System;
 pub use crate::task::{SpawnOptions, TaskFailed};
 
@@ -116,6 +119,7 @@ pub mod channel;
 pub mod children;
 pub mod context;
 pub mod continuous_stream;
+pub mod send;
 pub mod system;
 pub mod task;
 

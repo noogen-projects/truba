@@ -183,7 +183,7 @@ async fn child_reply_is_sent_to_the_actor() {
     let mut children = Children::new(&ctx);
     let (sender, mut receiver) = mpsc::channel(1);
 
-    let id = children.spawn_reply(async { 2 + 2 }, sender, ActorMessage::Computed);
+    let id = children.spawn_report(async { 2 + 2 }, sender, ActorMessage::Computed);
 
     assert_eq!(
         timeout(LIMIT, receiver.recv()).await.unwrap(),
@@ -220,4 +220,21 @@ async fn children_are_aborted_with_their_set() {
     drop(children);
     assert!(timeout(LIMIT, second_dropped).await.unwrap().is_err());
     wait_no_handles(&ctx).await;
+}
+
+// The names before 0.1.9 still work
+#[allow(deprecated)]
+#[tokio::test]
+async fn former_names_of_the_report_api() {
+    use truba::ReplySender;
+
+    let ctx = Context::new();
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+
+    sender.send_reply(1).await.unwrap();
+    let mut children = Children::new(&ctx);
+    children.spawn_reply(async { 2 }, sender, |value| value);
+
+    assert_eq!(receiver.recv().await, Some(1));
+    assert_eq!(receiver.recv().await, Some(2));
 }
