@@ -2,6 +2,7 @@
 
 pub use tokio;
 
+pub use crate::ask::{Ask, AskError, AskReply, AskWait, Reply, TrySend};
 pub use crate::channel::{
     BroadcastChannel, Channel, Message, MpscChannel, Receiver, Sender, UnboundedMpscChannel, WatchChannel,
 };
@@ -110,6 +111,7 @@ macro_rules! spawn_event_loop {
     };
 }
 
+pub mod ask;
 pub mod channel;
 pub mod children;
 pub mod context;

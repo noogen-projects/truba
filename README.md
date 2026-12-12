@@ -51,4 +51,46 @@ async fn main() {
 }
 ```
 
+## Request-reply
+
+A message can carry the sender of its reply; `ask` builds such a message, sends it at once and gives
+a future of the reply:
+
+```rust
+use std::time::Duration;
+
+use tokio::sync::oneshot;
+use truba::{Ask, DefaultContext, Message, MpscChannel, Reply};
+
+enum Request {
+    Double(u32, oneshot::Sender<u32>),
+}
+
+impl Message for Request {
+    type Channel = MpscChannel<Self>;
+}
+
+#[tokio::main]
+async fn main() {
+    let ctx = DefaultContext::new();
+    let mut requests = ctx.receiver::<Request>();
+    ctx.spawn(async move {
+        while let Some(Request::Double(value, reply)) = requests.recv().await {
+            reply.reply(value * 2);
+        }
+    });
+
+    let reply = ctx.sender::<Request>().ask(|reply| Request::Double(21, reply));
+    assert_eq!(reply.timeout(Duration::from_secs(1)).await, Ok(42));
+}
+```
+
+- `ask` sends at the call, not at the first poll: the order of the requests to several actors is the
+  order of the calls, and the replies can be awaited together. A full bounded channel refuses the
+  request (`AskError::NotSent`).
+- `ask_wait` (`AskWait`) waits for room in a bounded channel instead.
+- `AskReply::timeout` gives `AskError::Timeout` if the actor does not reply in time;
+  `AskError::Dropped` — the actor has dropped the reply sender.
+- `Reply::reply` on the actor side tells whether the asker is still there.
+
 This and more examples you can find in the [examples](examples/) directory.
