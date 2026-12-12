@@ -12,7 +12,7 @@ pub use crate::children::ReplySender;
 pub use crate::context::{Context, DefaultActorId, DefaultContext};
 pub use crate::continuous_stream::ContinuousStream;
 pub use crate::send::{SendWait, TrySend};
-pub use crate::system::System;
+pub use crate::system::{ActorShutdown, System};
 pub use crate::task::{SpawnOptions, TaskFailed};
 
 #[macro_export]
@@ -112,6 +112,38 @@ macro_rules! spawn_event_loop {
             )
         })
     };
+}
+
+/// Spawns an [`event_loop!`] as a task of the actor `actor_id` ([`Context::spawn_actor`]) that also breaks on the
+/// [`ActorShutdown`] signal of the actor, so [`Context::stop_actor`] stops it: `spawn_actor_event_loop!(ctx,
+/// actor_id, { ... })`. The actor id is cloned.
+///
+/// The receiver of the signal is taken at the call, before the task is spawned: a stop that comes right after is not
+/// missed.
+#[macro_export]
+macro_rules! spawn_actor_event_loop {
+    ($ctx: expr, $actor_id: expr, { $($select: tt)* }) => {
+        $crate::spawn_actor_event_loop!($ctx, $actor_id, with $crate::task::SpawnOptions::default(), { $($select)* })
+    };
+    ($ctx: expr, $actor_id: expr, with $options: expr, { $($select: tt)* }) => {{
+        let actor_id = $actor_id;
+        #[allow(non_snake_case)]
+        let mut crate__actor_shutdown_in_ = $ctx.actor_receiver::<$crate::ActorShutdown>(actor_id.clone());
+
+        $ctx.clone().spawn_actor_with(actor_id, $options, async move {
+            $crate::event_loop!(
+                $ctx,
+                {
+                    $($select)*
+                    Ok(_) = crate__actor_shutdown_in_.changed() => {
+                        if crate__actor_shutdown_in_.borrow().is_some() {
+                            break
+                        }
+                    },
+                }
+            )
+        })
+    }};
 }
 
 pub mod ask;

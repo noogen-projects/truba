@@ -5,6 +5,7 @@ use std::future::Future;
 use std::hash::Hash;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::{FutureExt, future};
 use parking_lot::{Mutex, MutexGuard};
@@ -12,8 +13,9 @@ use tokio::runtime::Handle;
 use tokio::sync::broadcast;
 use tokio::task::{self, AbortHandle, JoinError, JoinHandle};
 
+use crate::system::ActorShutdown;
 use crate::task::{SpawnOptions, TaskFailed, TaskFailures, panic_reason};
-use crate::{Channel, Message, System, TaskId};
+use crate::{Channel, Message, System, TaskId, WatchChannel};
 
 #[derive(Clone, Default)]
 pub struct TaskHandles {
@@ -93,6 +95,68 @@ impl Drop for RemoveHandle {
     }
 }
 
+/// The running tasks of the actors, by their ids. A task takes itself out when it finishes, however it does — it
+/// completes, panics or is aborted — so whatever is here is still running.
+struct ActorTasks<ActorId> {
+    tasks: Arc<Mutex<HashMap<ActorId, Vec<TaskId>>>>,
+}
+
+// Not derived: the derives would require `ActorId: Clone`
+impl<ActorId> Clone for ActorTasks<ActorId> {
+    fn clone(&self) -> Self {
+        Self {
+            tasks: self.tasks.clone(),
+        }
+    }
+}
+
+// Not derived: the derives would require `ActorId: Default`
+impl<ActorId> Default for ActorTasks<ActorId> {
+    fn default() -> Self {
+        Self {
+            tasks: Default::default(),
+        }
+    }
+}
+
+impl<ActorId: Eq + Hash> ActorTasks<ActorId> {
+    fn add(&self, actor_id: ActorId, task_id: TaskId) {
+        self.tasks.lock().entry(actor_id).or_default().push(task_id);
+    }
+
+    fn remove(&self, actor_id: &ActorId, task_id: TaskId) {
+        let mut tasks = self.tasks.lock();
+        if let Some(actor_tasks) = tasks.get_mut(actor_id) {
+            actor_tasks.retain(|id| *id != task_id);
+            if actor_tasks.is_empty() {
+                tasks.remove(actor_id);
+            }
+        }
+    }
+
+    fn running(&self, actor_id: &ActorId) -> Vec<TaskId> {
+        self.tasks.lock().get(actor_id).cloned().unwrap_or_default()
+    }
+
+    /// Takes the tasks of the actor out: they are no longer its tasks.
+    fn take(&self, actor_id: &ActorId) -> Vec<TaskId> {
+        self.tasks.lock().remove(actor_id).unwrap_or_default()
+    }
+}
+
+// Takes the task out of the tasks of its actor when the task finishes or is dropped without having run
+struct RemoveActorTask<ActorId: Eq + Hash> {
+    tasks: ActorTasks<ActorId>,
+    actor_id: ActorId,
+    task_id: TaskId,
+}
+
+impl<ActorId: Eq + Hash> Drop for RemoveActorTask<ActorId> {
+    fn drop(&mut self) {
+        self.tasks.remove(&self.actor_id, self.task_id);
+    }
+}
+
 pub type DefaultActorId = String;
 pub type DefaultContext = Context<DefaultActorId>;
 
@@ -100,6 +164,8 @@ pub struct Context<ActorId = DefaultActorId> {
     system: Arc<Mutex<System<ActorId>>>,
     handles: TaskHandles,
     failures: TaskFailures,
+    /// The tasks spawned as tasks of the actors ([`Self::spawn_actor`])
+    actor_tasks: ActorTasks<ActorId>,
 }
 
 // Not derived: the derive would require `ActorId: Clone`
@@ -109,6 +175,7 @@ impl<ActorId> Clone for Context<ActorId> {
             system: self.system.clone(),
             handles: self.handles.clone(),
             failures: self.failures.clone(),
+            actor_tasks: self.actor_tasks.clone(),
         }
     }
 }
@@ -119,6 +186,7 @@ impl<ActorId> Default for Context<ActorId> {
             system: Default::default(),
             handles: Default::default(),
             failures: Default::default(),
+            actor_tasks: Default::default(),
         }
     }
 }
@@ -133,6 +201,7 @@ impl<ActorId> Context<ActorId> {
             system: Arc::new(Mutex::new(system)),
             handles: Default::default(),
             failures: Default::default(),
+            actor_tasks: Default::default(),
         }
     }
 
@@ -167,6 +236,14 @@ impl<ActorId> Context<ActorId> {
         T: Future<Output = ()> + Send + 'static,
     {
         let task_id = self.system().next_task_id();
+        self.spawn_task(task_id, options, future);
+        task_id
+    }
+
+    fn spawn_task<T>(&self, task_id: TaskId, options: SpawnOptions, future: T)
+    where
+        T: Future<Output = ()> + Send + 'static,
+    {
         let SpawnOptions { name, runtime } = options;
         let remove = RemoveHandle {
             handles: self.handles.clone(),
@@ -192,8 +269,6 @@ impl<ActorId> Context<ActorId> {
             Some(runtime) => runtime.spawn(task),
             None => tokio::spawn(task),
         });
-
-        task_id
     }
 
     /// Aborts the task. `false` - the task is already finished.
@@ -278,7 +353,107 @@ impl<ActorId> Context<ActorId> {
     }
 }
 
+impl<ActorId: Eq + Hash + Clone + Send + 'static> Context<ActorId> {
+    /// Spawns the task as one of the actor: [`Self::stop_actor`] waits for it.
+    pub fn spawn_actor<T>(&self, actor_id: impl Into<ActorId>, future: T) -> TaskId
+    where
+        T: Future<Output = ()> + Send + 'static,
+    {
+        self.spawn_actor_with(actor_id, SpawnOptions::default(), future)
+    }
+
+    pub fn spawn_actor_with<T>(&self, actor_id: impl Into<ActorId>, options: SpawnOptions, future: T) -> TaskId
+    where
+        T: Future<Output = ()> + Send + 'static,
+    {
+        let actor_id = actor_id.into();
+        let task_id = self.system().next_task_id();
+
+        // Recorded before the task is spawned, and taken out by the task itself when it is over
+        self.actor_tasks.add(actor_id.clone(), task_id);
+        let remove = RemoveActorTask {
+            tasks: self.actor_tasks.clone(),
+            actor_id,
+            task_id,
+        };
+        self.spawn_task(task_id, options, async move {
+            let _remove = remove;
+            future.await
+        });
+        task_id
+    }
+}
+
 impl<ActorId: Eq + Hash> Context<ActorId> {
+    /// The tasks of the actor that are running.
+    pub fn actor_tasks(&self, actor_id: &ActorId) -> Vec<TaskId> {
+        self.actor_tasks.running(actor_id)
+    }
+
+    /// Removes all the channels of the actor and the record of its tasks, without stopping them: the senders and
+    /// receivers that are held go on working, a new one is of a new channel. `false` - there is no such actor.
+    pub fn remove_actor(&self, actor_id: &ActorId) -> bool {
+        let had_tasks = !self.actor_tasks.take(actor_id).is_empty();
+        self.system().remove_actor(actor_id) || had_tasks
+    }
+
+    /// Whether the actor has channels or running tasks.
+    pub fn has_actor(&self, actor_id: &ActorId) -> bool {
+        self.system().has_actor(actor_id) || !self.actor_tasks(actor_id).is_empty()
+    }
+
+    // The tasks are taken out: the stop that signals is the one that waits for them
+    fn signal_actor_shutdown(&self, actor_id: &ActorId) -> Vec<TaskId>
+    where
+        ActorId: Clone,
+    {
+        self.system()
+            .actor_sender_of_custom_channel::<ActorShutdown>(actor_id.clone(), WatchChannel::create)
+            .send_replace(Some(ActorShutdown));
+        self.actor_tasks.take(actor_id)
+    }
+
+    /// Stops the actor: signals [`ActorShutdown`] to it, waits for its tasks ([`Self::spawn_actor`]) and removes it
+    /// from the system. An actor run with [`spawn_actor_event_loop!`](crate::spawn_actor_event_loop) breaks its loop
+    /// on the signal; the other tasks of the actor have to watch `ctx.actor_receiver::<ActorShutdown>(actor_id)`
+    /// themselves, or they are waited for until they finish - see [`Self::stop_actor_within`].
+    ///
+    /// The other actors and the system go on. The actor can be run again after: it gets new channels.
+    pub async fn stop_actor(&self, actor_id: &ActorId)
+    where
+        ActorId: Clone,
+    {
+        for task_id in self.signal_actor_shutdown(actor_id) {
+            self.join(&task_id).await.ok();
+        }
+        self.remove_actor(actor_id);
+    }
+
+    /// As [`Self::stop_actor`], but the tasks of the actor that have not finished in `timeout` are aborted.
+    /// `false` - some were.
+    pub async fn stop_actor_within(&self, actor_id: &ActorId, timeout: Duration) -> bool
+    where
+        ActorId: Clone,
+    {
+        let task_ids = self.signal_actor_shutdown(actor_id);
+        let join = async {
+            for task_id in &task_ids {
+                self.join(task_id).await.ok();
+            }
+        };
+        let stopped = tokio::time::timeout(timeout, join).await.is_ok();
+        if !stopped {
+            for task_id in &task_ids {
+                self.abort(task_id);
+            }
+            for task_id in &task_ids {
+                self.join(task_id).await.ok();
+            }
+        }
+        self.remove_actor(actor_id);
+        stopped
+    }
+
     pub fn extract_actor_channel<M: Message>(&self, actor_id: &ActorId) -> Option<M::Channel> {
         self.system().extract_actor_channel::<M>(actor_id)
     }

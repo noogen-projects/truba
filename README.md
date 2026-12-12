@@ -125,4 +125,30 @@ The whole of it is in [examples/ask_and_report.rs](examples/ask_and_report.rs).
 Sending to a channel has the same two forms: `TrySend::try_send` does not wait and fails on a full
 channel, `SendWait::send_wait` waits for room.
 
+## Stopping one actor
+
+`Context::shutdown` stops everything. To stop one actor — and run it again later — give its tasks to
+the context by its id:
+
+```rust ignore
+let mut requests = ctx.actor_receiver::<Request>(actor_id);
+truba::spawn_actor_event_loop!(ctx, actor_id, {
+    Some(request) = requests.recv() => { /* ... */ },
+});
+
+ctx.stop_actor(&actor_id).await;
+```
+
+- `spawn_actor_event_loop!` runs the loop as a task of the actor (`Context::spawn_actor`) that also
+  breaks on the `ActorShutdown` signal of that actor.
+- `stop_actor` sends the signal, waits for the tasks of the actor and removes all its channels; the
+  other actors go on. `stop_actor_within` aborts the tasks that have not finished in time. A task
+  spawned with `spawn_actor` without the macro watches
+  `ctx.actor_receiver::<ActorShutdown>(actor_id)` itself.
+- `remove_actor` only removes the channels and the task record of the actor.
+- After the stop, a sender held from before is of a closed channel; a new one, taken from the
+  context, is of the new channel of the actor run again.
+
+See [examples/stop_actor.rs](examples/stop_actor.rs).
+
 This and more examples you can find in the [examples](examples/) directory.

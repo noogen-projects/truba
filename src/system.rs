@@ -83,6 +83,14 @@ impl Message for SystemShutdown {
     type Channel = WatchChannel<Self>;
 }
 
+/// The signal for one actor to stop, in its actor channel: sent by `Context::stop_actor`.
+#[derive(Debug, Clone, Copy)]
+pub struct ActorShutdown;
+
+impl Message for ActorShutdown {
+    type Channel = WatchChannel<Self>;
+}
+
 pub struct System<ActorId> {
     next_task_id: TaskId,
     channels: Channels,
@@ -100,6 +108,16 @@ impl<ActorId> Default for System<ActorId> {
 }
 
 impl<ActorId: Eq + Hash> System<ActorId> {
+    /// Removes all the channels of the actor. `false` - the system has none.
+    pub fn remove_actor(&mut self, actor_id: &ActorId) -> bool {
+        self.actor_channels.remove(actor_id).is_some()
+    }
+
+    /// Whether the system keeps channels of the actor.
+    pub fn has_actor(&self, actor_id: &ActorId) -> bool {
+        self.actor_channels.contains_key(actor_id)
+    }
+
     pub fn get_actor_channel<M: Message>(&self, actor_id: &ActorId) -> Option<&M::Channel> {
         self.actor_channels.get(actor_id)?.get::<M>()
     }
