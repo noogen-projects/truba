@@ -4,7 +4,7 @@ use std::future::Future;
 use tokio::task::AbortHandle;
 
 use crate::send::SendWait;
-use crate::task::SpawnOptions;
+use crate::task::{SpawnOptions, run_blocking};
 use crate::{Context, DefaultActorId, TaskId};
 
 /// The former name of [`SendWait`].
@@ -83,6 +83,38 @@ impl<ActorId> Children<ActorId> {
             let message = wrap(future.await);
             sender.send_wait(message).await.ok();
         })
+    }
+
+    /// As [`Self::spawn_report`] for a blocking `work` — a long computation, synchronous I/O: it runs off the async
+    /// threads, so the event loop of the actor goes on, and its result comes as a message.
+    ///
+    /// A blocking work cannot be stopped once it runs: when the child is aborted — the actor has stopped — the work
+    /// runs to its end and the result is dropped.
+    pub fn spawn_blocking_report<T, M>(
+        &mut self,
+        work: impl FnOnce() -> T + Send + 'static,
+        sender: impl SendWait<M>,
+        wrap: impl FnOnce(T) -> M + Send + 'static,
+    ) -> TaskId
+    where
+        T: Send + 'static,
+        M: Send + 'static,
+    {
+        self.spawn_blocking_report_with(SpawnOptions::default(), work, sender, wrap)
+    }
+
+    pub fn spawn_blocking_report_with<T, M>(
+        &mut self,
+        options: SpawnOptions,
+        work: impl FnOnce() -> T + Send + 'static,
+        sender: impl SendWait<M>,
+        wrap: impl FnOnce(T) -> M + Send + 'static,
+    ) -> TaskId
+    where
+        T: Send + 'static,
+        M: Send + 'static,
+    {
+        self.spawn_report_with(options, run_blocking(work), sender, wrap)
     }
 
     /// The former name of [`Self::spawn_report`].

@@ -151,6 +151,24 @@ ctx.stop_actor(&actor_id).await;
 
 See [examples/stop_actor.rs](examples/stop_actor.rs).
 
+## Blocking work
+
+A handler runs in the event loop of its actor, on an async thread. A long computation or synchronous
+I/O there holds the thread and stops the actor from handling anything else, so it goes to the
+blocking threads of the runtime:
+
+- `Context::spawn_blocking(work)` — a blocking work as a task of the context: joined, waited for by
+  `shutdown`, its panic reported, as any other task;
+- `Children::spawn_blocking_report(work, sender, wrap)` — a blocking work of an actor, whose result
+  comes back as a message to its queue, as with `spawn_report`.
+
+A blocking work cannot be stopped once it runs: aborting its task — or stopping its actor — only stops
+waiting for it, the work runs to its end and its result is dropped.
+
+If the work needs the state of the actor, the actor hands the state over and gets it back with the
+report; meanwhile the requests that need it wait in the actor, in their order. See
+[examples/blocking_actor.rs](examples/blocking_actor.rs).
+
 ## Single ends of a channel
 
 An mpsc channel has one receiver, a watch channel one sender. The context hands such an end out once:

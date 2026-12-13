@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::sync::Arc;
+use std::{future, panic};
 
 use parking_lot::Mutex;
 use tokio::runtime::Handle;
@@ -85,9 +86,22 @@ impl TaskFailures {
                 Ok(failure) => return failure,
                 // the missed failures are stored
                 Err(broadcast::error::RecvError::Lagged(_)) => {},
-                Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+                Err(broadcast::error::RecvError::Closed) => future::pending().await,
             }
         }
+    }
+}
+
+/// Runs the blocking `work` on the blocking threads of the current runtime and waits for it. A panic of the work
+/// goes on in the waiting task.
+pub(crate) async fn run_blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(err) => match err.try_into_panic() {
+            Ok(panic) => panic::resume_unwind(panic),
+            // The runtime is shutting down and has dropped the work before it started
+            Err(_) => future::pending().await,
+        },
     }
 }
 

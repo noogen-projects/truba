@@ -14,7 +14,7 @@ use tokio::sync::broadcast;
 use tokio::task::{self, AbortHandle, JoinError, JoinHandle};
 
 use crate::system::ActorShutdown;
-use crate::task::{SpawnOptions, TaskFailed, TaskFailures, panic_reason};
+use crate::task::{SpawnOptions, TaskFailed, TaskFailures, panic_reason, run_blocking};
 use crate::{Channel, Message, System, TaskId, WatchChannel};
 
 #[derive(Clone, Default)]
@@ -238,6 +238,21 @@ impl<ActorId> Context<ActorId> {
         let task_id = self.system().next_task_id();
         self.spawn_task(task_id, options, future);
         task_id
+    }
+
+    /// Spawns the blocking `work` — a long computation, synchronous I/O — as a task of the context, off the async
+    /// threads (`tokio::task::spawn_blocking`): it is joined, waited for by [`Self::shutdown`] and its panic is
+    /// reported as of any other task.
+    ///
+    /// A blocking work cannot be stopped once it runs: aborting the task only stops waiting for it.
+    pub fn spawn_blocking(&self, work: impl FnOnce() + Send + 'static) -> TaskId {
+        self.spawn_blocking_with(SpawnOptions::default(), work)
+    }
+
+    /// As [`Self::spawn_blocking`], with the options: the work runs on the blocking threads of the runtime of the
+    /// options.
+    pub fn spawn_blocking_with(&self, options: SpawnOptions, work: impl FnOnce() + Send + 'static) -> TaskId {
+        self.spawn_with(options, run_blocking(work))
     }
 
     fn spawn_task<T>(&self, task_id: TaskId, options: SpawnOptions, future: T)
