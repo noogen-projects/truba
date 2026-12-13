@@ -151,4 +151,15 @@ ctx.stop_actor(&actor_id).await;
 
 See [examples/stop_actor.rs](examples/stop_actor.rs).
 
+## Single ends of a channel
+
+An mpsc channel has one receiver, a watch channel one sender. The context hands such an end out once:
+
+- taking it again while the first one is alive is a bug — the second one would be of a channel nobody
+  uses, and its actor would silently get nothing. `receiver`/`sender` (and the `actor_` ones) panic
+  on it in debug builds; release builds give the dead end, as before;
+- `try_receiver`/`try_sender` (and `try_actor_receiver`/`try_actor_sender`) give `None` instead;
+- when the end is dropped — its actor has stopped — the channel is closed, and the next call makes a
+  new one. The senders held from before are of the closed channel: take a new one from the context.
+
 This and more examples you can find in the [examples](examples/) directory.

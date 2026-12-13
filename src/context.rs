@@ -323,8 +323,21 @@ impl<ActorId> Context<ActorId> {
         self.system().sender::<M>()
     }
 
+    /// The receiver of the channel of the message. A channel with a single receiver (mpsc) gives it once: taking
+    /// it again while the first one is alive is a bug — the new one would get nothing — and panics in debug builds.
+    /// When the first one is dropped, the channel is made anew. [`Self::try_receiver`] gives `None` instead.
     pub fn receiver<M: Message>(&self) -> <M::Channel as Channel>::Receiver {
         self.system().receiver::<M>()
+    }
+
+    /// As [`Self::sender`], but `None` if the channel has a single sender (watch) and it is taken already.
+    pub fn try_sender<M: Message>(&self) -> Option<<M::Channel as Channel>::Sender> {
+        self.system().try_sender::<M>()
+    }
+
+    /// As [`Self::receiver`], but `None` if the channel has a single receiver (mpsc) and it is taken already.
+    pub fn try_receiver<M: Message>(&self) -> Option<<M::Channel as Channel>::Receiver> {
+        self.system().try_receiver::<M>()
     }
 
     pub fn is_channel_closed<M: Message>(&self) -> Option<bool> {
@@ -489,6 +502,22 @@ impl<ActorId: Eq + Hash + fmt::Display> Context<ActorId> {
 
     pub fn actor_receiver<M: Message>(&self, actor_id: impl Into<ActorId>) -> <M::Channel as Channel>::Receiver {
         self.system().actor_receiver::<M>(actor_id.into())
+    }
+
+    /// As [`Self::actor_sender`], but `None` if the channel has a single sender and it is taken already.
+    pub fn try_actor_sender<M: Message>(
+        &self,
+        actor_id: impl Into<ActorId>,
+    ) -> Option<<M::Channel as Channel>::Sender> {
+        self.system().try_actor_sender::<M>(actor_id.into())
+    }
+
+    /// As [`Self::actor_receiver`], but `None` if the channel has a single receiver and it is taken already.
+    pub fn try_actor_receiver<M: Message>(
+        &self,
+        actor_id: impl Into<ActorId>,
+    ) -> Option<<M::Channel as Channel>::Receiver> {
+        self.system().try_actor_receiver::<M>(actor_id.into())
     }
 
     pub fn is_actor_channel_closed<M: Message>(&self, actor_id: impl Borrow<ActorId>) -> Option<bool> {

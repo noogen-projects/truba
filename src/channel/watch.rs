@@ -23,7 +23,11 @@ impl<T: Send + Sync> Channel for WatchChannel<T> {
     }
 
     fn sender(&self) -> Self::Sender {
-        self.sender.lock().take().unwrap_or_else(|| watch::channel(None).0)
+        self.try_sender().unwrap_or_else(|| watch::channel(None).0)
+    }
+
+    fn try_sender(&self) -> Option<Self::Sender> {
+        self.sender.lock().take()
     }
 
     fn receiver(&self) -> Self::Receiver {

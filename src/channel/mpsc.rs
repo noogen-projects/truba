@@ -20,6 +20,7 @@ impl<T> MpscChannel<T> {
         }
     }
 
+    #[allow(clippy::mem_replace_option_with_some)]
     pub fn into_inner(self) -> (mpsc::Sender<T>, Option<mpsc::Receiver<T>>) {
         let (sender, receiver) = mpsc::channel(1);
         (
@@ -42,7 +43,11 @@ impl<T: Send> Channel for MpscChannel<T> {
     }
 
     fn receiver(&self) -> Self::Receiver {
-        self.receiver.lock().take().unwrap_or_else(|| mpsc::channel(1).1)
+        self.try_receiver().unwrap_or_else(|| mpsc::channel(1).1)
+    }
+
+    fn try_receiver(&self) -> Option<Self::Receiver> {
+        self.receiver.lock().take()
     }
 
     fn is_closed(&self) -> bool {
@@ -70,6 +75,7 @@ impl<T: Send> UnboundedMpscChannel<T> {
         }
     }
 
+    #[allow(clippy::mem_replace_option_with_some)]
     pub fn into_inner(self) -> (mpsc::UnboundedSender<T>, Option<mpsc::UnboundedReceiver<T>>) {
         let (sender, receiver) = mpsc::unbounded_channel();
         (
@@ -92,10 +98,11 @@ impl<T: Send> Channel for UnboundedMpscChannel<T> {
     }
 
     fn receiver(&self) -> Self::Receiver {
-        self.receiver
-            .lock()
-            .take()
-            .unwrap_or_else(|| mpsc::unbounded_channel().1)
+        self.try_receiver().unwrap_or_else(|| mpsc::unbounded_channel().1)
+    }
+
+    fn try_receiver(&self) -> Option<Self::Receiver> {
+        self.receiver.lock().take()
     }
 
     fn is_closed(&self) -> bool {

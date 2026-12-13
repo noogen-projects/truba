@@ -1,10 +1,11 @@
+use std::any::type_name;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::hash::Hash;
 use std::marker::PhantomData;
 
-use typemap_ors::{Entry, Key, SendMap};
+use typemap_ors::{Key, SendMap};
 
 use crate::{Channel, Context, Message, TaskId, WatchChannel};
 
@@ -22,45 +23,57 @@ impl Default for Channels {
     }
 }
 
-impl Channels {
-    fn sender<M: Message>(&mut self, constructor: impl FnOnce() -> M::Channel) -> <M::Channel as Channel>::Sender {
-        match self.0.entry::<ChannelKey<M>>() {
-            Entry::Occupied(entry) => {
-                let channel = entry.get();
-                let sender = channel.sender();
+// A single end of a channel that is handed out again while the first one is alive is a bug of the caller: the new
+// end is dead. Loud in debug builds; release builds keep handing the dead end out, as before
+fn channel_end_is_taken<M>(end: &str) {
+    if cfg!(debug_assertions) {
+        panic!(
+            "the {end} of the `{}` channel is taken already and is alive: another one gets no messages across; \
+             take it once, or use the `try_` method",
+            type_name::<M>()
+        );
+    }
+}
 
-                if !channel.is_closed() {
-                    sender
-                } else {
-                    self.0.insert::<ChannelKey<M>>(constructor());
-                    self.0
-                        .get::<ChannelKey<M>>()
-                        .expect("always present, just added before")
-                        .sender()
-                }
-            },
-            Entry::Vacant(entry) => entry.insert(constructor()).sender(),
+impl Channels {
+    // The channel of the message, made anew if there is none or it is closed: its taken end is dropped
+    fn get_or_insert_channel<M: Message>(&mut self, constructor: impl FnOnce() -> M::Channel) -> &M::Channel {
+        if self.0.get::<ChannelKey<M>>().is_none_or(|channel| channel.is_closed()) {
+            self.0.insert::<ChannelKey<M>>(constructor());
         }
+        self.0
+            .get::<ChannelKey<M>>()
+            .expect("always present, just checked or added")
+    }
+
+    fn try_sender<M: Message>(
+        &mut self,
+        constructor: impl FnOnce() -> M::Channel,
+    ) -> Option<<M::Channel as Channel>::Sender> {
+        self.get_or_insert_channel::<M>(constructor).try_sender()
+    }
+
+    fn try_receiver<M: Message>(
+        &mut self,
+        constructor: impl FnOnce() -> M::Channel,
+    ) -> Option<<M::Channel as Channel>::Receiver> {
+        self.get_or_insert_channel::<M>(constructor).try_receiver()
+    }
+
+    fn sender<M: Message>(&mut self, constructor: impl FnOnce() -> M::Channel) -> <M::Channel as Channel>::Sender {
+        let channel = self.get_or_insert_channel::<M>(constructor);
+        channel.try_sender().unwrap_or_else(|| {
+            channel_end_is_taken::<M>("sender");
+            channel.sender()
+        })
     }
 
     fn receiver<M: Message>(&mut self, constructor: impl FnOnce() -> M::Channel) -> <M::Channel as Channel>::Receiver {
-        match self.0.entry::<ChannelKey<M>>() {
-            Entry::Occupied(entry) => {
-                let channel = entry.get();
-                let receiver = channel.receiver();
-
-                if !channel.is_closed() {
-                    receiver
-                } else {
-                    self.0.insert::<ChannelKey<M>>(constructor());
-                    self.0
-                        .get::<ChannelKey<M>>()
-                        .expect("always present, just added before")
-                        .receiver()
-                }
-            },
-            Entry::Vacant(entry) => entry.insert(constructor()).receiver(),
-        }
+        let channel = self.get_or_insert_channel::<M>(constructor);
+        channel.try_receiver().unwrap_or_else(|| {
+            channel_end_is_taken::<M>("receiver");
+            channel.receiver()
+        })
     }
 
     fn get<M: Message>(&self) -> Option<&M::Channel> {
@@ -147,6 +160,28 @@ impl<ActorId: Eq + Hash> System<ActorId> {
             .or_default()
             .receiver::<M>(constructor)
     }
+
+    pub fn try_actor_sender_of_custom_channel<M: Message>(
+        &mut self,
+        actor_id: ActorId,
+        constructor: impl FnOnce() -> M::Channel,
+    ) -> Option<<M::Channel as Channel>::Sender> {
+        self.actor_channels
+            .entry(actor_id)
+            .or_default()
+            .try_sender::<M>(constructor)
+    }
+
+    pub fn try_actor_receiver_of_custom_channel<M: Message>(
+        &mut self,
+        actor_id: ActorId,
+        constructor: impl FnOnce() -> M::Channel,
+    ) -> Option<<M::Channel as Channel>::Receiver> {
+        self.actor_channels
+            .entry(actor_id)
+            .or_default()
+            .try_receiver::<M>(constructor)
+    }
 }
 
 impl<ActorId: Eq + Hash + fmt::Display> System<ActorId> {
@@ -158,6 +193,18 @@ impl<ActorId: Eq + Hash + fmt::Display> System<ActorId> {
     pub fn actor_receiver<M: Message>(&mut self, actor_id: ActorId) -> <M::Channel as Channel>::Receiver {
         let string_actor_id = actor_id.to_string();
         self.actor_receiver_of_custom_channel::<M>(actor_id, || M::create_actor_channel(string_actor_id))
+    }
+
+    /// As [`Self::actor_sender`], but `None` if the channel has a single sender and it is taken already.
+    pub fn try_actor_sender<M: Message>(&mut self, actor_id: ActorId) -> Option<<M::Channel as Channel>::Sender> {
+        let string_actor_id = actor_id.to_string();
+        self.try_actor_sender_of_custom_channel::<M>(actor_id, || M::create_actor_channel(string_actor_id))
+    }
+
+    /// As [`Self::actor_receiver`], but `None` if the channel has a single receiver and it is taken already.
+    pub fn try_actor_receiver<M: Message>(&mut self, actor_id: ActorId) -> Option<<M::Channel as Channel>::Receiver> {
+        let string_actor_id = actor_id.to_string();
+        self.try_actor_receiver_of_custom_channel::<M>(actor_id, || M::create_actor_channel(string_actor_id))
     }
 }
 
@@ -184,12 +231,36 @@ impl<ActorId> System<ActorId> {
         self.channels.receiver::<M>(constructor)
     }
 
+    pub fn try_sender_of_custom_channel<M: Message>(
+        &mut self,
+        constructor: impl FnOnce() -> M::Channel,
+    ) -> Option<<M::Channel as Channel>::Sender> {
+        self.channels.try_sender::<M>(constructor)
+    }
+
+    pub fn try_receiver_of_custom_channel<M: Message>(
+        &mut self,
+        constructor: impl FnOnce() -> M::Channel,
+    ) -> Option<<M::Channel as Channel>::Receiver> {
+        self.channels.try_receiver::<M>(constructor)
+    }
+
     pub fn sender<M: Message>(&mut self) -> <M::Channel as Channel>::Sender {
         self.sender_of_custom_channel::<M>(|| M::create_channel())
     }
 
     pub fn receiver<M: Message>(&mut self) -> <M::Channel as Channel>::Receiver {
         self.receiver_of_custom_channel::<M>(|| M::create_channel())
+    }
+
+    /// As [`Self::sender`], but `None` if the channel has a single sender and it is taken already.
+    pub fn try_sender<M: Message>(&mut self) -> Option<<M::Channel as Channel>::Sender> {
+        self.try_sender_of_custom_channel::<M>(|| M::create_channel())
+    }
+
+    /// As [`Self::receiver`], but `None` if the channel has a single receiver and it is taken already.
+    pub fn try_receiver<M: Message>(&mut self) -> Option<<M::Channel as Channel>::Receiver> {
+        self.try_receiver_of_custom_channel::<M>(|| M::create_channel())
     }
 
     pub fn close_all_channels(&mut self) {
