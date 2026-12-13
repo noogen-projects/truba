@@ -4,7 +4,8 @@ pub use tokio;
 
 pub use crate::ask::{Ask, AskError, AskReply, AskWait, Reply};
 pub use crate::channel::{
-    BroadcastChannel, Channel, Message, MpscChannel, Receiver, Sender, UnboundedMpscChannel, WatchChannel,
+    BroadcastChannel, Channel, DEFAULT_CAPACITY, Message, MpscChannel, Receiver, Sender, UnboundedMpscChannel,
+    WatchChannel,
 };
 pub use crate::children::Children;
 #[allow(deprecated)]
@@ -15,6 +16,7 @@ pub use crate::send::{SendWait, TrySend};
 pub use crate::system::{ActorShutdown, System};
 pub use crate::task::{SpawnOptions, TaskFailed};
 
+/// A bare loop of `tokio::select!`: it ends only by a `break` in a branch, and knows nothing of the shutdown.
 #[macro_export]
 macro_rules! raw_event_loop {
     ($($select: tt)*) => {
@@ -24,6 +26,8 @@ macro_rules! raw_event_loop {
     };
 }
 
+/// A loop of `tokio::select!` that also ends when every branch is disabled — all the channels it receives from are
+/// closed. It knows nothing of the shutdown.
 #[macro_export]
 macro_rules! min_event_loop {
     ({ $($select: tt)* }) => {
@@ -33,6 +37,17 @@ macro_rules! min_event_loop {
     };
 }
 
+/// The event loop of an actor: `event_loop!(ctx, { <branches of tokio::select!> })`. It takes the context — the
+/// actor does not keep it, so the channels of a stopped system close — and ends when:
+/// - the system shuts down ([`Context::shutdown`]);
+/// - every branch is disabled: all the channels the loop receives from are closed;
+/// - a branch breaks.
+///
+/// The branches are polled in their order (`biased`), the shutdown last: the messages that are in the queues
+/// already are handled before the loop ends.
+///
+/// If the system is gone already — its shutdown channel is closed, as after `System::close_all_channels` — the
+/// branches are polled once, for what is ready at once, and the loop ends.
 #[macro_export]
 macro_rules! event_loop {
     ($ctx: expr, { $($select: tt)* }) => {{

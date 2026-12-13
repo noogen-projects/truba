@@ -5,6 +5,7 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use crate::Channel;
+use crate::channel::DEFAULT_CAPACITY;
 
 pub struct MpscChannel<T> {
     sender: Arc<Mutex<mpsc::Sender<T>>>,
@@ -35,7 +36,15 @@ impl<T: Send> Channel for MpscChannel<T> {
     type Receiver = mpsc::Receiver<T>;
 
     fn create() -> Self {
-        Self::new(1024)
+        Self::new(DEFAULT_CAPACITY)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self::new(capacity)
+    }
+
+    fn actor_with_capacity(_actor_id: impl Into<String>, capacity: usize) -> Self {
+        Self::new(capacity)
     }
 
     fn sender(&self) -> Self::Sender {
@@ -126,7 +135,7 @@ mod tests {
 
         let ctx = DefaultContext::new();
 
-        assert!(matches!(ctx.extract_channel::<Value>(), None));
+        assert!(ctx.extract_channel::<Value>().is_none());
 
         let sender = ctx.sender::<Value>();
         let mut receiver = ctx.receiver::<Value>();
@@ -141,7 +150,7 @@ mod tests {
 
         drop(sender);
         drop(extracted_sender);
-        assert!(matches!(receiver.recv().await, None));
+        assert!(receiver.recv().await.is_none());
 
         let sender = ctx.sender::<Value>();
         drop(sender);
@@ -153,7 +162,7 @@ mod tests {
         assert_eq!(receiver.recv().await.unwrap().0, "extracted");
 
         drop(sender);
-        assert!(matches!(receiver.recv().await, None));
+        assert!(receiver.recv().await.is_none());
 
         let mut receiver = ctx.receiver::<Value>();
         let (sender, _) = ctx.extract_channel::<Value>().unwrap().into_inner();
@@ -162,7 +171,7 @@ mod tests {
         assert_eq!(receiver.recv().await.unwrap().0, "extracted");
 
         drop(sender);
-        assert!(matches!(receiver.recv().await, None));
+        assert!(receiver.recv().await.is_none());
 
         let mut receiver = ctx.receiver::<Value>();
         let (sender, _) = ctx.extract_channel::<Value>().unwrap().into_inner();

@@ -169,6 +169,34 @@ If the work needs the state of the actor, the actor hands the state over and get
 report; meanwhile the requests that need it wait in the actor, in their order. See
 [examples/blocking_actor.rs](examples/blocking_actor.rs).
 
+## Channels
+
+A message type names its channel, and the context keeps one channel of every message type — and one
+more for every actor that is addressed by its id:
+
+```rust ignore
+impl Message for Request {
+    type Channel = MpscChannel<Self>;
+
+    // 1024 unless said otherwise
+    const CAPACITY: usize = 16;
+}
+
+ctx.sender::<Request>();                  // the common channel of `Request`
+ctx.actor_sender::<Request>("worker-1");  // the channel of `Request` of the actor `worker-1`
+```
+
+- `MpscChannel` — a bounded queue with one receiver; `UnboundedMpscChannel` — the same without a
+  bound; `BroadcastChannel` — every receiver gets every message; `WatchChannel` — the latest value,
+  one sender.
+- `Message::CAPACITY` is the capacity of the bounded ones. A full `MpscChannel` makes `send` and
+  `ask_wait` wait, and `try_send` and `ask` fail.
+- The actor id of a context is any `Eq + Hash` type (`Context<ActorId>`, `String` by default). The
+  `actor_sender`/`actor_receiver` methods need it to be `Display` as well: the channel is created
+  with the id as a string (`Channel::actor_create`), for channels that name themselves by it. An id
+  that is not `Display` takes its channels with `actor_sender_of_custom_channel` and
+  `actor_receiver_of_custom_channel`.
+
 ## Single ends of a channel
 
 An mpsc channel has one receiver, a watch channel one sender. The context hands such an end out once:

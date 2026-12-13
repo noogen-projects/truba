@@ -510,7 +510,13 @@ impl<ActorId: Eq + Hash> Context<ActorId> {
     }
 }
 
+// `Display`: the channel of an actor is created with the id as a string ([`Channel::actor_create`]), for the
+// channels that name themselves by it. An id that is not `Display` takes its channels with the `_of_custom_channel`
+// methods above
 impl<ActorId: Eq + Hash + fmt::Display> Context<ActorId> {
+    /// The sender of the channel of the message that is the actor's own. The id is `Display`, since the channel is
+    /// created with it ([`Channel::actor_create`]); for an id that is not, there is
+    /// [`Self::actor_sender_of_custom_channel`].
     pub fn actor_sender<M: Message>(&self, actor_id: impl Into<ActorId>) -> <M::Channel as Channel>::Sender {
         self.system().actor_sender::<M>(actor_id.into())
     }

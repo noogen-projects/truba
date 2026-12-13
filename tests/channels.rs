@@ -119,3 +119,29 @@ mod taken_twice {
         let _second = ctx.sender::<Watched>();
     }
 }
+
+#[derive(Debug)]
+struct Small(#[allow(dead_code)] u32);
+
+impl Message for Small {
+    type Channel = MpscChannel<Self>;
+
+    const CAPACITY: usize = 2;
+}
+
+#[tokio::test]
+async fn capacity_of_the_channel_is_of_its_message() {
+    let ctx = Context::new();
+
+    // The common channel and the one of an actor
+    for sender in [ctx.sender::<Small>(), ctx.actor_sender::<Small>("actor")] {
+        assert_eq!(sender.max_capacity(), 2);
+        sender.try_send(Small(1)).unwrap();
+        sender.try_send(Small(2)).unwrap();
+        assert!(sender.try_send(Small(3)).is_err());
+    }
+
+    // By default
+    assert_eq!(ctx.sender::<Queued>().max_capacity(), truba::DEFAULT_CAPACITY);
+    assert_eq!(ctx.actor_sender::<Queued>("actor").max_capacity(), 1024);
+}
